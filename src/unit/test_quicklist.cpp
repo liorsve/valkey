@@ -137,6 +137,17 @@ static int itrprintr_rev(quicklist *ql, int print) {
         err += _ql_verify((a), (b), (c), (d), (e)); \
     } while (0)
 
+/* Check that the O(1) memory counter matches a full walk of the nodes. */
+static int _ql_verify_mem_usage(quicklist *ql) {
+    size_t tracked = quicklistMemUsage(ql);
+    size_t walked = quicklistMemUsageFullWalk(ql);
+    if (tracked != walked) {
+        printf("quicklist memory usage wrong: tracked %zu, full walk %zu\n", tracked, walked);
+        return 1;
+    }
+    return 0;
+}
+
 static int _ql_verify_compress(quicklist *ql) {
     int errors = 0;
     if (quicklistAllowsCompression(ql)) {
@@ -175,6 +186,7 @@ static int _ql_verify(quicklist *ql, uint32_t len, uint32_t count, uint32_t head
     int errors = 0;
 
     ql_info(ql);
+    errors += _ql_verify_mem_usage(ql);
     if (len != ql->len) {
         printf("quicklist length wrong: expected %d, got %lu", len, ql->len);
         errors++;
@@ -230,7 +242,7 @@ static void ql_release_iterator(quicklistIter *iter) {
     quicklist *ql = nullptr;
     if (iter) ql = iter->quicklist;
     quicklistReleaseIterator(iter);
-    if (ql && _ql_verify_compress(ql)) {
+    if (ql && (_ql_verify_compress(ql) || _ql_verify_mem_usage(ql))) {
         abort();
     }
 }
@@ -2076,4 +2088,220 @@ TEST_F(QuicklistTest, quicklistMergeSizeOverflowRejected) {
 
     zfree(a);
     zfree(b);
+}
+
+/*-----------------------------------------------------------------------------
+ * Memory usage tracking tests
+ *----------------------------------------------------------------------------*/
+
+/* Fill 'buf' with 'len' bytes. Repetitive content compresses well with LZF;
+ * random content does not, so both the compressed and the uncompressed state
+ * of interior nodes are exercised. */
+static void mem_fill_value(char *buf, size_t len, int compressible) {
+    for (size_t i = 0; i < len; i++) buf[i] = compressible ? (char)('a' + (i % 4)) : (char)('a' + rand() % 26);
+}
+
+/* Return a value length for the random mutation test: mostly small values
+ * that go into listpacks, sometimes values above the plain node threshold. */
+static size_t mem_random_value_len(size_t plain_threshold) {
+    if (rand() % 10 == 0) return plain_threshold + (size_t)(rand() % 2000);
+    return 1 + (size_t)(rand() % 300);
+}
+
+#define ASSERT_MEM_USAGE_MATCHES(ql) ASSERT_EQ(quicklistMemUsage(ql), quicklistMemUsageFullWalk(ql))
+
+TEST_F(QuicklistTest, quicklistMemUsageEmptyList) {
+    quicklist *ql = quicklistNew(-2, 0);
+    ASSERT_EQ(quicklistMemUsage(ql), sizeof(quicklist));
+    ASSERT_MEM_USAGE_MATCHES(ql);
+    quicklistRelease(ql);
+}
+
+/* Pushing and then popping every element must bring the counter back to the
+ * size of an empty quicklist, with and without compression. */
+TEST_F(QuicklistTest, quicklistMemUsageReturnsToBaseAfterPops) {
+    char buf[512];
+    for (int c = 0; c < option_count; c++) {
+        for (int f = 0; f < fill_count; f++) {
+            quicklist *ql = quicklistNew(fills[f], options[c]);
+            for (int i = 0; i < 600; i++) {
+                size_t len = 16 + (size_t)(i % 200);
+                mem_fill_value(buf, len, i % 3);
+                if (i % 2)
+                    quicklistPushTail(ql, buf, len);
+                else
+                    quicklistPushHead(ql, buf, len);
+            }
+            ASSERT_MEM_USAGE_MATCHES(ql);
+            ASSERT_GT(quicklistMemUsage(ql), sizeof(quicklist));
+            while (quicklistPop(ql, (rand() % 2) ? QUICKLIST_HEAD : QUICKLIST_TAIL, NULL, NULL, NULL)) {
+                ASSERT_MEM_USAGE_MATCHES(ql);
+            }
+            ASSERT_EQ(quicklistMemUsage(ql), sizeof(quicklist));
+            quicklistRelease(ql);
+        }
+    }
+}
+
+/* A compressed interior node is counted with its compressed size, so with
+ * compressible values a compressed list is smaller than an uncompressed one. */
+TEST_F(QuicklistTest, quicklistMemUsageCountsCompressedSize) {
+    char buf[256];
+    mem_fill_value(buf, sizeof(buf), 1);
+    quicklist *raw = quicklistNew(-2, 0);
+    quicklist *compressed = quicklistNew(-2, 1);
+    for (int i = 0; i < 500; i++) {
+        quicklistPushTail(raw, buf, sizeof(buf));
+        quicklistPushTail(compressed, buf, sizeof(buf));
+    }
+    ASSERT_MEM_USAGE_MATCHES(raw);
+    ASSERT_MEM_USAGE_MATCHES(compressed);
+    ASSERT_EQ(raw->len, compressed->len);
+    ASSERT_LT(quicklistMemUsage(compressed), quicklistMemUsage(raw));
+    quicklistRelease(raw);
+    quicklistRelease(compressed);
+}
+
+/* Reading a compressed node through an iterator decompresses into a buffer
+ * owned by the iterator and must not change the counter. Replacing or
+ * inserting through the iterator promotes that buffer into the node, which
+ * must be counted. */
+TEST_F(QuicklistTest, quicklistMemUsageIteratorDecompressAndPromote) {
+    char buf[256];
+    mem_fill_value(buf, sizeof(buf), 1);
+    quicklist *ql = quicklistNew(-2, 1);
+    for (int i = 0; i < 400; i++) quicklistPushTail(ql, buf, sizeof(buf));
+    size_t before = quicklistMemUsage(ql);
+
+    quicklistIter *iter = quicklistGetIterator(ql, AL_START_HEAD);
+    quicklistEntry entry;
+    while (quicklistNext(iter, &entry)) ASSERT_EQ(quicklistMemUsage(ql), before);
+    quicklistReleaseIterator(iter);
+    ASSERT_EQ(quicklistMemUsage(ql), before);
+    ASSERT_MEM_USAGE_MATCHES(ql);
+
+    long middle = (long)(ql->count / 2);
+    for (int round = 0; round < 50; round++) {
+        iter = quicklistGetIteratorEntryAtIdx(ql, middle + round, &entry);
+        ASSERT_NE(iter, nullptr);
+        quicklistReplaceEntry(iter, &entry, (char *)"replacement", 11);
+        quicklistReleaseIterator(iter);
+        ASSERT_MEM_USAGE_MATCHES(ql);
+
+        iter = quicklistGetIteratorEntryAtIdx(ql, middle - round, &entry);
+        ASSERT_NE(iter, nullptr);
+        if (round % 2)
+            quicklistInsertAfter(iter, &entry, buf, sizeof(buf));
+        else
+            quicklistInsertBefore(iter, &entry, buf, sizeof(buf));
+        quicklistReleaseIterator(iter);
+        ASSERT_MEM_USAGE_MATCHES(ql);
+    }
+    quicklistRelease(ql);
+}
+
+/* Random sequence of every kind of mutation, with and without compression,
+ * with packed and plain nodes, checking the counter after each step. */
+TEST_F(QuicklistTest, quicklistMemUsageRandomMutations) {
+    const size_t plain_threshold = 1000;
+    static int compress_depths[] = {0, 1, 2, 4};
+    static int node_fills[] = {-2, -1, 4, 32};
+    const int steps = accurate ? 20000 : 3000;
+    char *buf = (char *)zmalloc(plain_threshold + 2000);
+
+    ASSERT_TRUE(quicklistSetPackedThreshold(plain_threshold));
+    for (int c = 0; c < 4; c++) {
+        for (int f = 0; f < 4; f++) {
+            quicklist *ql = quicklistNew(node_fills[f], compress_depths[c]);
+            for (int step = 0; step < steps; step++) {
+                size_t len = mem_random_value_len(plain_threshold);
+                mem_fill_value(buf, len, rand() % 2);
+                int op = rand() % 10;
+                if (ql->count == 0 && op >= 2) op = rand() % 2;
+                long index = ql->count ? (long)(rand() % ql->count) : 0;
+                if (op == 0) {
+                    quicklistPushHead(ql, buf, len);
+                } else if (op == 1) {
+                    quicklistPushTail(ql, buf, len);
+                } else if (op == 2) {
+                    quicklistPop(ql, (rand() % 2) ? QUICKLIST_HEAD : QUICKLIST_TAIL, NULL, NULL, NULL);
+                } else if (op == 3 || op == 4) {
+                    quicklistEntry entry;
+                    quicklistIter *iter = quicklistGetIteratorEntryAtIdx(ql, index, &entry);
+                    ASSERT_NE(iter, nullptr);
+                    if (op == 3)
+                        quicklistInsertBefore(iter, &entry, buf, len);
+                    else
+                        quicklistInsertAfter(iter, &entry, buf, len);
+                    quicklistReleaseIterator(iter);
+                } else if (op == 5) {
+                    quicklistReplaceAtIndex(ql, index, buf, len);
+                } else if (op == 6) {
+                    quicklistDelRange(ql, index, 1 + rand() % 40);
+                } else if (op == 7) {
+                    /* Delete every third element while iterating, as LREM does. */
+                    quicklistIter *iter = quicklistGetIterator(ql, (rand() % 2) ? AL_START_HEAD : AL_START_TAIL);
+                    quicklistEntry entry;
+                    int position = 0;
+                    while (quicklistNext(iter, &entry)) {
+                        if (position++ % 3 == 0) quicklistDelEntry(iter, &entry);
+                    }
+                    quicklistReleaseIterator(iter);
+                } else if (op == 8) {
+                    /* Rotating a plain tail node does not restore the compress
+                     * depth invariant, so only packed tails are rotated here. */
+                    if (!QL_NODE_IS_PLAIN(ql->tail)) quicklistRotate(ql);
+                } else {
+                    quicklist *copy = quicklistDup(ql);
+                    ASSERT_MEM_USAGE_MATCHES(copy);
+                    quicklistRelease(copy);
+                }
+                ASSERT_MEM_USAGE_MATCHES(ql);
+            }
+            /* Deleting everything brings the counter back to the empty size. */
+            quicklistDelRange(ql, 0, (long)ql->count);
+            ASSERT_EQ(quicklistMemUsage(ql), sizeof(quicklist));
+            quicklistRelease(ql);
+        }
+    }
+    quicklistSetPackedThreshold(0);
+    zfree(buf);
+}
+
+/* Nodes appended from serialized listpacks and plain values (the RDB load
+ * path) are counted like any other node. */
+TEST_F(QuicklistTest, quicklistMemUsageAppendListpackAndPlainNode) {
+    for (int c = 0; c < option_count; c++) {
+        quicklist *ql = quicklistNew(-2, options[c]);
+        char buf[200];
+        mem_fill_value(buf, sizeof(buf), 1);
+        for (int i = 0; i < 20; i++) {
+            unsigned char *lp = lpNew(0);
+            for (int j = 0; j < 30; j++) lp = lpAppend(lp, (unsigned char *)buf, sizeof(buf));
+            quicklistAppendListpack(ql, lp);
+            unsigned char *plain = (unsigned char *)zmalloc(sizeof(buf));
+            memcpy(plain, buf, sizeof(buf));
+            quicklistAppendPlainNode(ql, plain, sizeof(buf));
+            ASSERT_MEM_USAGE_MATCHES(ql);
+        }
+        quicklist *copy = quicklistDup(ql);
+        ASSERT_MEM_USAGE_MATCHES(copy);
+        quicklistRelease(copy);
+        quicklistRelease(ql);
+    }
+}
+
+/* Each bookmark adds one bookmark slot to the struct. */
+TEST_F(QuicklistTest, quicklistMemUsageBookmarks) {
+    quicklist *ql = quicklistNew(1, 0);
+    quicklistPushTail(ql, (char *)"1", 1);
+    quicklistPushTail(ql, (char *)"2", 1);
+    size_t before = quicklistMemUsage(ql);
+    ASSERT_TRUE(quicklistBookmarkCreate(&ql, "_first", ql->head));
+    ASSERT_EQ(quicklistMemUsage(ql), before + sizeof(quicklistBookmark));
+    ASSERT_MEM_USAGE_MATCHES(ql);
+    ASSERT_TRUE(quicklistBookmarkDelete(ql, "_first"));
+    ASSERT_EQ(quicklistMemUsage(ql), before);
+    ASSERT_MEM_USAGE_MATCHES(ql);
+    quicklistRelease(ql);
 }
