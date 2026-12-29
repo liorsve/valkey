@@ -96,7 +96,7 @@ quicklistBookmark *_quicklistBookmarkFindByName(quicklist *ql, const char *name)
 quicklistBookmark *_quicklistBookmarkFindByNode(quicklist *ql, quicklistNode *node);
 void _quicklistBookmarkDelete(quicklist *ql, quicklistBookmark *bm);
 
-static quicklistNode *_quicklistSplitNode(quicklistNode *node, int offset, int after);
+static quicklistNode *_quicklistSplitNode(quicklist *quicklist, quicklistNode *node, int offset, int after);
 static quicklistNode *_quicklistMergeNodes(quicklist *quicklist, quicklistNode *center);
 
 /* Simple way to give quicklistEntry structs default values with one call. */
@@ -109,6 +109,36 @@ static quicklistNode *_quicklistMergeNodes(quicklist *quicklist, quicklistNode *
         (e)->offset = 123456789;     \
         (e)->sz = 0;                 \
     } while (0)
+
+/* Memory accounting.
+ *
+ * quicklist->entry_bytes is the logical size of the entries of all the nodes
+ * that are linked in the list:
+ * - An uncompressed node (listpack or plain value) needs node->sz bytes.
+ * - A compressed node needs sizeof(quicklistLZF) + lzf->sz bytes.
+ * The counter holds the bytes the data needs, not the bytes the allocator
+ * handed out, so it does not depend on the allocator or its size classes and
+ * it never has to ask the allocator for a block size.
+ *
+ * The counter changes when a node is linked (__quicklistInsertNode()) or
+ * unlinked (__quicklistDelNode()), when the listpack of a linked node changes
+ * in place (quicklistLinkedNodeUpdateSz()), when the value of a linked plain
+ * node is replaced, and when a linked node is compressed or decompressed.
+ * A node that is not linked yet, for example the new half of a split, is
+ * counted when it is inserted. */
+static inline size_t quicklistNodeEntryBytes(const quicklistNode *node) {
+    if (node->encoding == QUICKLIST_NODE_ENCODING_LZF) {
+        return sizeof(quicklistLZF) + ((const quicklistLZF *)node->entry)->sz;
+    }
+    return node->sz;
+}
+
+/* Replace the contribution of a linked node to the counter: 'old_bytes' is
+ * what the node needed before its entry changed. */
+static inline void quicklistUpdateEntryBytes(quicklist *quicklist, size_t old_bytes, size_t new_bytes) {
+    quicklist->entry_bytes -= old_bytes;
+    quicklist->entry_bytes += new_bytes;
+}
 
 static inline void quicklistIterFreeBuffer(quicklistIter *iter) {
     zfree(iter->decompressed_buf);
@@ -144,6 +174,7 @@ static void quicklistIterPromoteDecompressedNode(quicklistIter *iter) {
         /* decompressed_buf is only allocated for LZF nodes; if node->encoding changed
          * externally while the iterator was parked on it, the iterator was invalidated. */
         assert(node && node->encoding == QUICKLIST_NODE_ENCODING_LZF);
+        quicklistUpdateEntryBytes(iter->quicklist, quicklistNodeEntryBytes(node), node->sz);
         zfree(node->entry);
         node->entry = iter->decompressed_buf;
         iter->decompressed_buf = NULL;
@@ -161,6 +192,7 @@ quicklist *quicklistCreate(void) {
     quicklist->head = quicklist->tail = NULL;
     quicklist->len = 0;
     quicklist->count = 0;
+    quicklist->entry_bytes = 0;
     quicklist->compress = 0;
     quicklist->fill = -2;
     quicklist->bookmark_count = 0;
@@ -218,6 +250,34 @@ unsigned long quicklistCount(const quicklist *ql) {
     return ql->count;
 }
 
+/* Return the logical memory used by the quicklist in O(1): the quicklist
+ * struct, its bookmark slots, one quicklistNode struct per node and the
+ * entries of all nodes (see quicklist->entry_bytes). Bookmark names are not
+ * counted: only active defrag creates bookmarks, and only for a short time. */
+size_t quicklistMemUsage(const quicklist *ql) {
+    return sizeof(quicklist) + ql->bookmark_count * sizeof(quicklistBookmark) + ql->len * sizeof(quicklistNode) +
+           ql->entry_bytes;
+}
+
+/* Compute the same value as quicklistMemUsage() by walking all nodes. The
+ * listpack of an uncompressed packed node is measured with lpBytes() instead
+ * of the cached node->sz, so a stale node->sz is caught as well. O(N), meant
+ * for debug assertions and tests. */
+size_t quicklistMemUsageFullWalk(const quicklist *ql) {
+    size_t bytes = sizeof(quicklist) + ql->bookmark_count * sizeof(quicklistBookmark);
+    for (const quicklistNode *node = ql->head; node; node = node->next) {
+        bytes += sizeof(quicklistNode);
+        if (node->encoding == QUICKLIST_NODE_ENCODING_LZF) {
+            bytes += sizeof(quicklistLZF) + ((const quicklistLZF *)node->entry)->sz;
+        } else if (QL_NODE_IS_PLAIN(node)) {
+            bytes += node->sz;
+        } else {
+            bytes += lpBytes(node->entry);
+        }
+    }
+    return bytes;
+}
+
 /* Free entire quicklist. */
 void quicklistRelease(quicklist *quicklist) {
     unsigned long len;
@@ -271,11 +331,20 @@ static int __quicklistCompressNode(quicklistNode *node) {
     return 1;
 }
 
+/* Compress 'node', which is linked in 'quicklist', and update the memory
+ * counter if the node was compressed. */
+static int quicklistCompressLinkedNode(quicklist *quicklist, quicklistNode *node) {
+    size_t raw_bytes = quicklistNodeEntryBytes(node);
+    if (!__quicklistCompressNode(node)) return 0;
+    quicklistUpdateEntryBytes(quicklist, raw_bytes, quicklistNodeEntryBytes(node));
+    return 1;
+}
+
 /* Compress only uncompressed nodes. */
-#define quicklistCompressNode(_node)                                       \
+#define quicklistCompressNode(_ql, _node)                                  \
     do {                                                                   \
         if ((_node) && (_node)->encoding == QUICKLIST_NODE_ENCODING_RAW) { \
-            __quicklistCompressNode((_node));                              \
+            quicklistCompressLinkedNode((_ql), (_node));                   \
         }                                                                  \
     } while (0)
 
@@ -298,19 +367,28 @@ static int __quicklistDecompressNode(quicklistNode *node) {
     return 1;
 }
 
+/* Decompress 'node', which is linked in 'quicklist', and update the memory
+ * counter if the node was decompressed. */
+static int quicklistDecompressLinkedNode(quicklist *quicklist, quicklistNode *node) {
+    size_t compressed_bytes = quicklistNodeEntryBytes(node);
+    if (!__quicklistDecompressNode(node)) return 0;
+    quicklistUpdateEntryBytes(quicklist, compressed_bytes, quicklistNodeEntryBytes(node));
+    return 1;
+}
+
 /* Decompress only compressed nodes. */
-#define quicklistDecompressNode(_node)                                     \
+#define quicklistDecompressNode(_ql, _node)                                \
     do {                                                                   \
         if ((_node) && (_node)->encoding == QUICKLIST_NODE_ENCODING_LZF) { \
-            __quicklistDecompressNode((_node));                            \
+            quicklistDecompressLinkedNode((_ql), (_node));                 \
         }                                                                  \
     } while (0)
 
 /* Force node to not be immediately re-compressible */
-#define quicklistDecompressNodeForUse(_node)                               \
+#define quicklistDecompressNodeForUse(_ql, _node)                          \
     do {                                                                   \
         if ((_node) && (_node)->encoding == QUICKLIST_NODE_ENCODING_LZF) { \
-            __quicklistDecompressNode((_node));                            \
+            quicklistDecompressLinkedNode((_ql), (_node));                 \
             (_node)->recompress = 1;                                       \
         }                                                                  \
     } while (0)
@@ -330,7 +408,7 @@ size_t quicklistGetLzf(const quicklistNode *node, void **data) {
  * The only way to guarantee interior nodes get compressed is to iterate
  * to our "interior" compress depth then compress the next node we find.
  * If compress depth is larger than the entire list, we return immediately. */
-static void __quicklistCompress(const quicklist *quicklist, quicklistNode *node) {
+static void __quicklistCompress(quicklist *quicklist, quicklistNode *node) {
     if (quicklist->len == 0) return;
 
     /* The head and tail should never be compressed (we should not attempt to recompress them) */
@@ -344,26 +422,26 @@ static void __quicklistCompress(const quicklist *quicklist, quicklistNode *node)
     /* Optimized cases for small depth counts */
     if (quicklist->compress == 1) {
         quicklistNode *h = quicklist->head, *t = quicklist->tail;
-        quicklistDecompressNode(h);
-        quicklistDecompressNode(t);
+        quicklistDecompressNode(quicklist, h);
+        quicklistDecompressNode(quicklist, t);
         if (h != node && t != node)
-            quicklistCompressNode(node);
+            quicklistCompressNode(quicklist, node);
         return;
     } else if (quicklist->compress == 2) {
         quicklistNode *h = quicklist->head, *hn = h->next, *hnn = hn->next;
         quicklistNode *t = quicklist->tail, *tp = t->prev, *tpp = tp->prev;
-        quicklistDecompressNode(h);
-        quicklistDecompressNode(hn);
-        quicklistDecompressNode(t);
-        quicklistDecompressNode(tp);
+        quicklistDecompressNode(quicklist, h);
+        quicklistDecompressNode(quicklist, hn);
+        quicklistDecompressNode(quicklist, t);
+        quicklistDecompressNode(quicklist, tp);
         if (h != node && hn != node && t != node && tp != node) {
-            quicklistCompressNode(node);
+            quicklistCompressNode(quicklist, node);
         }
         if (hnn != t) {
-            quicklistCompressNode(hnn);
+            quicklistCompressNode(quicklist, hnn);
         }
         if (tpp != h) {
-            quicklistCompressNode(tpp);
+            quicklistCompressNode(quicklist, tpp);
         }
         return;
     }
@@ -377,8 +455,8 @@ static void __quicklistCompress(const quicklist *quicklist, quicklistNode *node)
     int depth = 0;
     int in_depth = 0;
     while (depth++ < quicklist->compress) {
-        quicklistDecompressNode(forward);
-        quicklistDecompressNode(reverse);
+        quicklistDecompressNode(quicklist, forward);
+        quicklistDecompressNode(quicklist, reverse);
 
         if (forward == node || reverse == node) in_depth = 1;
 
@@ -390,11 +468,11 @@ static void __quicklistCompress(const quicklist *quicklist, quicklistNode *node)
         reverse = reverse->prev;
     }
 
-    if (!in_depth) quicklistCompressNode(node);
+    if (!in_depth) quicklistCompressNode(quicklist, node);
 
     /* At this point, forward and reverse are one node beyond depth */
-    quicklistCompressNode(forward);
-    quicklistCompressNode(reverse);
+    quicklistCompressNode(quicklist, forward);
+    quicklistCompressNode(quicklist, reverse);
 }
 
 /* This macro is used to compress a node.
@@ -406,18 +484,18 @@ static void __quicklistCompress(const quicklist *quicklist, quicklistNode *node)
  *
  * If the 'recompress' flag of the node is false, we check whether the node is
  * within the range of compress depth before compressing it. */
-#define quicklistCompress(_ql, _node)            \
-    do {                                         \
-        if ((_node)->recompress)                 \
-            quicklistCompressNode((_node));      \
-        else                                     \
-            __quicklistCompress((_ql), (_node)); \
+#define quicklistCompress(_ql, _node)              \
+    do {                                           \
+        if ((_node)->recompress)                   \
+            quicklistCompressNode((_ql), (_node)); \
+        else                                       \
+            __quicklistCompress((_ql), (_node));   \
     } while (0)
 
 /* If we previously used quicklistDecompressNodeForUse(), just recompress. */
-#define quicklistRecompressOnly(_node)                           \
-    do {                                                         \
-        if ((_node)->recompress) quicklistCompressNode((_node)); \
+#define quicklistRecompressOnly(_ql, _node)                             \
+    do {                                                                \
+        if ((_node)->recompress) quicklistCompressNode((_ql), (_node)); \
     } while (0)
 
 /* Insert 'new_node' after 'old_node' if 'after' is 1.
@@ -449,6 +527,8 @@ static void __quicklistInsertNode(quicklist *quicklist, quicklistNode *old_node,
 
     /* Update len first, so in __quicklistCompress we know exactly len */
     quicklist->len++;
+    /* Count the entry before compression of nearby nodes adjusts the counter. */
+    quicklist->entry_bytes += quicklistNodeEntryBytes(new_node);
 
     if (old_node) quicklistCompress(quicklist, old_node);
 
@@ -548,10 +628,19 @@ static int _quicklistNodeAllowMerge(const quicklistNode *a, const quicklistNode 
     return 1;
 }
 
+/* Refresh node->sz of a node that is not linked in a quicklist. */
 #define quicklistNodeUpdateSz(node)          \
     do {                                     \
         (node)->sz = lpBytes((node)->entry); \
     } while (0)
+
+/* Refresh node->sz after the listpack of an uncompressed node that is linked
+ * in 'quicklist' changed in place, and move the memory counter by the change. */
+static inline void quicklistLinkedNodeUpdateSz(quicklist *quicklist, quicklistNode *node) {
+    size_t new_sz = lpBytes(node->entry);
+    quicklistUpdateEntryBytes(quicklist, node->sz, new_sz);
+    node->sz = new_sz;
+}
 
 static quicklistNode *__quicklistCreateNode(int container, void *value, size_t sz) {
     quicklistNode *new_node = quicklistCreateNode();
@@ -559,10 +648,11 @@ static quicklistNode *__quicklistCreateNode(int container, void *value, size_t s
     if (container == QUICKLIST_NODE_CONTAINER_PLAIN) {
         new_node->entry = zmalloc(sz);
         memcpy(new_node->entry, value, sz);
+        new_node->sz = sz;
     } else {
         new_node->entry = lpPrepend(lpNew(0), value, sz);
+        quicklistNodeUpdateSz(new_node);
     }
-    new_node->sz = sz;
     new_node->count++;
     return new_node;
 }
@@ -588,7 +678,7 @@ int quicklistPushHead(quicklist *quicklist, void *value, size_t sz) {
 
     if (likely(_quicklistNodeAllowInsert(quicklist->head, quicklist->fill, sz))) {
         quicklist->head->entry = lpPrepend(quicklist->head->entry, value, sz);
-        quicklistNodeUpdateSz(quicklist->head);
+        quicklistLinkedNodeUpdateSz(quicklist, quicklist->head);
     } else {
         quicklistNode *node = quicklistCreateNode();
         node->entry = lpPrepend(lpNew(0), value, sz);
@@ -614,7 +704,7 @@ int quicklistPushTail(quicklist *quicklist, void *value, size_t sz) {
 
     if (likely(_quicklistNodeAllowInsert(quicklist->tail, quicklist->fill, sz))) {
         quicklist->tail->entry = lpAppend(quicklist->tail->entry, value, sz);
-        quicklistNodeUpdateSz(quicklist->tail);
+        quicklistLinkedNodeUpdateSz(quicklist, quicklist->tail);
     } else {
         quicklistNode *node = quicklistCreateNode();
         node->entry = lpAppend(lpNew(0), value, sz);
@@ -688,6 +778,9 @@ static void __quicklistDelNode(quicklist *quicklist, quicklistNode *node) {
     /* Update len first, so in __quicklistCompress we know exactly len */
     quicklist->len--;
     quicklist->count -= node->count;
+    /* For a node whose listpack was moved into its neighbor by a merge, the
+     * entry is NULL and node->sz still holds the size the counter has for it. */
+    quicklist->entry_bytes -= quicklistNodeEntryBytes(node);
 
     /* If we deleted a node within our compress depth, we
      * now have compressed nodes needing to be decompressed. */
@@ -719,7 +812,7 @@ static int quicklistDelIndex(quicklist *quicklist, quicklistNode *node, unsigned
         gone = 1;
         __quicklistDelNode(quicklist, node);
     } else {
-        quicklistNodeUpdateSz(node);
+        quicklistLinkedNodeUpdateSz(quicklist, node);
     }
     quicklist->count--;
     /* If we deleted the node, the original node is no longer valid */
@@ -771,11 +864,13 @@ void quicklistReplaceEntry(quicklistIter *iter, quicklistEntry *entry, void *dat
     if (likely(!QL_NODE_IS_PLAIN(entry->node) && !isLargeElement(sz, quicklist->fill) &&
                (newentry = lpReplace(entry->node->entry, &entry->zi, data, sz)) != NULL)) {
         entry->node->entry = newentry;
-        quicklistNodeUpdateSz(entry->node);
+        quicklistLinkedNodeUpdateSz(quicklist, entry->node);
         /* entry->node is uncompressed (promoted above if it was LZF) */
         quicklistCompress(quicklist, entry->node);
     } else if (QL_NODE_IS_PLAIN(entry->node)) {
         if (isLargeElement(sz, quicklist->fill)) {
+            /* The node is uncompressed here: it was promoted above if it was LZF. */
+            quicklistUpdateEntryBytes(quicklist, entry->node->sz, sz);
             zfree(entry->node->entry);
             entry->node->entry = zmalloc(sz);
             entry->node->sz = sz;
@@ -791,7 +886,7 @@ void quicklistReplaceEntry(quicklistIter *iter, quicklistEntry *entry, void *dat
 
         /* If the entry is not at the tail, split the node at the entry's offset. */
         if (entry->offset != node->count - 1 && entry->offset != -1)
-            split_node = _quicklistSplitNode(node, entry->offset, 1);
+            split_node = _quicklistSplitNode(quicklist, node, entry->offset, 1);
 
         /* Create a new node and insert it after the original node.
          * If the original node was split, insert the split node after the new node. */
@@ -857,8 +952,8 @@ int quicklistReplaceAtIndex(quicklist *quicklist, long index, void *data, size_t
 static quicklistNode *_quicklistListpackMerge(quicklist *quicklist, quicklistNode *a, quicklistNode *b) {
     D("Requested merge (a,b) (%u, %u)", a->count, b->count);
 
-    quicklistDecompressNode(a);
-    quicklistDecompressNode(b);
+    quicklistDecompressNode(quicklist, a);
+    quicklistDecompressNode(quicklist, b);
     if ((lpMerge(&a->entry, &b->entry))) {
         /* We merged listpacks! Now remove the unused quicklistNode. */
         quicklistNode *keep = NULL, *nokeep = NULL;
@@ -870,7 +965,7 @@ static quicklistNode *_quicklistListpackMerge(quicklist *quicklist, quicklistNod
             keep = a;
         }
         keep->count = lpLength(keep->entry);
-        quicklistNodeUpdateSz(keep);
+        quicklistLinkedNodeUpdateSz(quicklist, keep);
         keep->recompress = 0; /* Prevent 'keep' from being recompressed if
                                * it becomes head or tail after merging. */
 
@@ -956,7 +1051,7 @@ static quicklistNode *_quicklistMergeNodes(quicklist *quicklist, quicklistNode *
  * The input node keeps all elements not taken by the returned node.
  *
  * Returns newly created node or NULL if split not possible. */
-static quicklistNode *_quicklistSplitNode(quicklistNode *node, int offset, int after) {
+static quicklistNode *_quicklistSplitNode(quicklist *quicklist, quicklistNode *node, int offset, int after) {
     size_t zl_sz = node->sz;
 
     quicklistNode *new_node = quicklistCreateNode();
@@ -976,9 +1071,11 @@ static quicklistNode *_quicklistSplitNode(quicklistNode *node, int offset, int a
 
     D("After %d (%d); ranges: [%d, %d], [%d, %d]", after, offset, orig_start, orig_extent, new_start, new_extent);
 
+    /* 'node' is linked, so its change is counted now. 'new_node' is not linked
+     * yet and is counted when the caller inserts it. */
     node->entry = lpDeleteRange(node->entry, orig_start, orig_extent);
     node->count = lpLength(node->entry);
-    quicklistNodeUpdateSz(node);
+    quicklistLinkedNodeUpdateSz(quicklist, node);
 
     new_node->entry = lpDeleteRange(new_node->entry, new_start, new_extent);
     new_node->count = lpLength(new_node->entry);
@@ -1010,6 +1107,7 @@ static void _quicklistInsert(quicklistIter *iter, quicklistEntry *entry, void *v
         }
         new_node = quicklistCreateNode();
         new_node->entry = lpPrepend(lpNew(0), value, sz);
+        quicklistNodeUpdateSz(new_node);
         __quicklistInsertNode(quicklist, NULL, new_node, after);
         new_node->count++;
         quicklist->count++;
@@ -1044,8 +1142,8 @@ static void _quicklistInsert(quicklistIter *iter, quicklistEntry *entry, void *v
         if (QL_NODE_IS_PLAIN(node) || (at_tail && after) || (at_head && !after)) {
             __quicklistInsertPlainNode(quicklist, node, value, sz, after);
         } else {
-            quicklistDecompressNodeForUse(node);
-            new_node = _quicklistSplitNode(node, entry->offset, after);
+            quicklistDecompressNodeForUse(quicklist, node);
+            new_node = _quicklistSplitNode(quicklist, node, entry->offset, after);
             quicklistNode *entry_node = __quicklistCreateNode(QUICKLIST_NODE_CONTAINER_PLAIN, value, sz);
             __quicklistInsertNode(quicklist, node, entry_node, after);
             __quicklistInsertNode(quicklist, entry_node, new_node, after);
@@ -1058,40 +1156,40 @@ static void _quicklistInsert(quicklistIter *iter, quicklistEntry *entry, void *v
     /* Now determine where and how to insert the new element */
     if (!full && after) {
         D("Not full, inserting after current position.");
-        quicklistDecompressNodeForUse(node);
+        quicklistDecompressNodeForUse(quicklist, node);
         node->entry = lpInsertString(node->entry, value, sz, entry->zi, LP_AFTER, NULL);
         node->count++;
-        quicklistNodeUpdateSz(node);
-        quicklistRecompressOnly(node);
+        quicklistLinkedNodeUpdateSz(quicklist, node);
+        quicklistRecompressOnly(quicklist, node);
     } else if (!full && !after) {
         D("Not full, inserting before current position.");
-        quicklistDecompressNodeForUse(node);
+        quicklistDecompressNodeForUse(quicklist, node);
         node->entry = lpInsertString(node->entry, value, sz, entry->zi, LP_BEFORE, NULL);
         node->count++;
-        quicklistNodeUpdateSz(node);
-        quicklistRecompressOnly(node);
+        quicklistLinkedNodeUpdateSz(quicklist, node);
+        quicklistRecompressOnly(quicklist, node);
     } else if (full && at_tail && avail_next && after) {
         /* If we are: at tail, next has free space, and inserting after:
          *   - insert entry at head of next node. */
         D("Full and tail, but next isn't full; inserting next node head");
         new_node = node->next;
-        quicklistDecompressNodeForUse(new_node);
+        quicklistDecompressNodeForUse(quicklist, new_node);
         new_node->entry = lpPrepend(new_node->entry, value, sz);
         new_node->count++;
-        quicklistNodeUpdateSz(new_node);
-        quicklistRecompressOnly(new_node);
-        quicklistRecompressOnly(node);
+        quicklistLinkedNodeUpdateSz(quicklist, new_node);
+        quicklistRecompressOnly(quicklist, new_node);
+        quicklistRecompressOnly(quicklist, node);
     } else if (full && at_head && avail_prev && !after) {
         /* If we are: at head, previous has free space, and inserting before:
          *   - insert entry at tail of previous node. */
         D("Full and head, but prev isn't full, inserting prev node tail");
         new_node = node->prev;
-        quicklistDecompressNodeForUse(new_node);
+        quicklistDecompressNodeForUse(quicklist, new_node);
         new_node->entry = lpAppend(new_node->entry, value, sz);
         new_node->count++;
-        quicklistNodeUpdateSz(new_node);
-        quicklistRecompressOnly(new_node);
-        quicklistRecompressOnly(node);
+        quicklistLinkedNodeUpdateSz(quicklist, new_node);
+        quicklistRecompressOnly(quicklist, new_node);
+        quicklistRecompressOnly(quicklist, node);
     } else if (full && ((at_tail && !avail_next && after) || (at_head && !avail_prev && !after))) {
         /* If we are: full, and our prev/next has no available space, then:
          *   - create new node and attach to quicklist */
@@ -1105,8 +1203,8 @@ static void _quicklistInsert(quicklistIter *iter, quicklistEntry *entry, void *v
         /* else, node is full we need to split it. */
         /* covers both after and !after cases */
         D("\tsplitting node...");
-        quicklistDecompressNodeForUse(node);
-        new_node = _quicklistSplitNode(node, entry->offset, after);
+        quicklistDecompressNodeForUse(quicklist, node);
+        new_node = _quicklistSplitNode(quicklist, node, entry->offset, after);
         if (after)
             new_node->entry = lpPrepend(new_node->entry, value, sz);
         else
@@ -1199,13 +1297,13 @@ int quicklistDelRange(quicklist *quicklist, const long start, const long count) 
         if (delete_entire_node || QL_NODE_IS_PLAIN(node)) {
             __quicklistDelNode(quicklist, node);
         } else {
-            quicklistDecompressNodeForUse(node);
+            quicklistDecompressNodeForUse(quicklist, node);
             node->entry = lpDeleteRange(node->entry, offset, del);
-            quicklistNodeUpdateSz(node);
+            quicklistLinkedNodeUpdateSz(quicklist, node);
             node->count -= del;
             quicklist->count -= del;
             quicklistDeleteIfEmpty(quicklist, node);
-            if (node) quicklistRecompressOnly(node);
+            if (node) quicklistRecompressOnly(quicklist, node);
         }
 
         extent -= del;
@@ -1306,7 +1404,7 @@ quicklistIter *quicklistGetIteratorAtIdx(quicklist *quicklist, const int directi
 void quicklistReleaseIterator(quicklistIter *iter) {
     if (!iter) return;
     quicklistIterFreeBuffer(iter);
-    if (iter->current) quicklistRecompressOnly(iter->current);
+    if (iter->current) quicklistRecompressOnly(iter->quicklist, iter->current);
 
     zfree(iter);
 }
@@ -1392,7 +1490,7 @@ int quicklistNext(quicklistIter *iter, quicklistEntry *entry) {
         /* We ran out of listpack entries.
          * Pick next node, update offset, then re-run retrieval. */
         quicklistIterFreeBuffer(iter);
-        quicklistRecompressOnly(iter->current);
+        quicklistRecompressOnly(iter->quicklist, iter->current);
         if (iter->direction == AL_START_HEAD) {
             /* Forward traversal */
             D("Jumping to start of next node");
@@ -1640,7 +1738,7 @@ void quicklistRepr(unsigned char *ql, int full) {
                node->attempted_compress);
 
         if (full) {
-            quicklistDecompressNode(node);
+            quicklistDecompressNode(quicklist, node);
             if (node->container == QUICKLIST_NODE_CONTAINER_PACKED) {
                 printf("{ listpack:\n");
                 lpRepr(node->entry);
@@ -1650,7 +1748,7 @@ void quicklistRepr(unsigned char *ql, int full) {
                 printf("{ entry : %s }\n", node->entry);
             }
             printf("}\n");
-            quicklistRecompressOnly(node);
+            quicklistRecompressOnly(quicklist, node);
         }
         node = node->next;
     }

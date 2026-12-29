@@ -2499,3 +2499,147 @@ foreach {pop} {BLPOP BLMPOP_RIGHT} {
     }
 
 } ;# stop servers
+
+# MEMORY USAGE of a quicklist reads a counter of the logical size of the list
+# that is kept up to date on every change. The counter does not depend on the
+# allocator, so equal content gives an equal result. With enable-debug-assert
+# (set in the test config), every MEMORY USAGE call and every free of a list
+# also compares the counter with a full walk of the nodes and crashes the
+# server if they differ, so the steps below call MEMORY USAGE often.
+foreach compress {0 1 2} {
+    start_server [list tags {"list"} overrides [list save "" list-max-listpack-size 4 list-compress-depth $compress]] {
+        # Values that LZF can compress, so interior nodes get compressed.
+        proc mem_val {i} { return "[string repeat m 40]-$i" }
+
+        proc mem_fill {key count} {
+            r del $key
+            for {set i 0} {$i < $count} {incr i} { r rpush $key [mem_val $i] }
+            assert_encoding quicklist $key
+        }
+
+        test "MEMORY USAGE of quicklist returns to the same value after push and pop (compress $compress)" {
+            mem_fill mylist{t} 100
+            set base [r memory usage mylist{t}]
+            for {set i 0} {$i < 40} {incr i} { r rpush mylist{t} [mem_val $i] }
+            assert_morethan [r memory usage mylist{t}] $base
+            r rpop mylist{t} 40
+            assert_equal $base [r memory usage mylist{t}]
+            for {set i 0} {$i < 40} {incr i} { r lpush mylist{t} [mem_val $i] }
+            assert_morethan [r memory usage mylist{t}] $base
+            for {set i 0} {$i < 40} {incr i} { r lpop mylist{t} }
+            assert_equal $base [r memory usage mylist{t}]
+        }
+
+        test "MEMORY USAGE of quicklist ignores SAMPLES (compress $compress)" {
+            mem_fill mylist{t} 100
+            set exact [r memory usage mylist{t} samples 0]
+            assert_equal $exact [r memory usage mylist{t} samples 1]
+            assert_equal $exact [r memory usage mylist{t}]
+        }
+
+        test "MEMORY USAGE of quicklist does not change on read commands (compress $compress)" {
+            mem_fill mylist{t} 100
+            set before [r memory usage mylist{t}]
+            r lrange mylist{t} 0 -1
+            r lindex mylist{t} 50
+            r lpos mylist{t} [mem_val 70]
+            assert_equal $before [r memory usage mylist{t}]
+        }
+
+        test "MEMORY USAGE of quicklist follows LINSERT, LSET, LREM and LTRIM (compress $compress)" {
+            mem_fill mylist{t} 100
+            r linsert mylist{t} before [mem_val 50] [mem_val new1]
+            r linsert mylist{t} after [mem_val 50] [mem_val new2]
+            r memory usage mylist{t}
+            r lset mylist{t} 40 [mem_val 99]
+            r lset mylist{t} 41 [string repeat y 200]
+            r lset mylist{t} 42 z
+            r memory usage mylist{t}
+            r lrem mylist{t} 0 [mem_val 10]
+            r lrem mylist{t} 2 [mem_val 20]
+            r lrem mylist{t} -1 [mem_val 30]
+            r memory usage mylist{t}
+            r ltrim mylist{t} 5 -5
+            r memory usage mylist{t}
+            r ltrim mylist{t} 20 60
+            r memory usage mylist{t}
+        }
+
+        test "MEMORY USAGE of quicklist follows LMOVE and blocking pops (compress $compress)" {
+            mem_fill src{t} 60
+            mem_fill dst{t} 60
+            for {set i 0} {$i < 30} {incr i} {
+                r lmove src{t} dst{t} left right
+                r rpoplpush dst{t} src{t}
+                r lmove src{t} src{t} right left
+            }
+            r memory usage src{t}
+            r memory usage dst{t}
+            r blpop src{t} 0
+            r brpop dst{t} 0
+            r blmove src{t} dst{t} left left 0
+            r blmpop 0 2 src{t} dst{t} right count 3
+            r memory usage src{t}
+            r memory usage dst{t}
+
+            # A blocked client is served by a push to another list.
+            set rd [valkey_deferring_client]
+            r del empty{t}
+            $rd blmove empty{t} dst{t} right left 0
+            wait_for_blocked_client
+            r rpush empty{t} [mem_val blocked]
+            assert_equal [mem_val blocked] [$rd read]
+            $rd close
+            r memory usage dst{t}
+        }
+
+        test "MEMORY USAGE of quicklist with plain nodes (compress $compress)" {
+            r debug quicklist-packed-threshold 100b
+            mem_fill mylist{t} 40
+            set big [string repeat b 500]
+            r lpush mylist{t} $big
+            r rpush mylist{t} $big
+            r linsert mylist{t} after [mem_val 20] $big
+            r linsert mylist{t} before [mem_val 10] $big
+            r memory usage mylist{t}
+            r lset mylist{t} 0 [string repeat c 700]
+            r lset mylist{t} -1 small
+            r lset mylist{t} 5 $big
+            r memory usage mylist{t}
+            r lrem mylist{t} 0 $big
+            r memory usage mylist{t}
+            r ltrim mylist{t} 1 -2
+            r memory usage mylist{t}
+            r debug quicklist-packed-threshold 0
+        } {OK} {needs:debug}
+
+        test "MEMORY USAGE of quicklist is equal after COPY, RESTORE and DEBUG RELOAD (compress $compress)" {
+            mem_fill lsrc{t} 100
+            r linsert lsrc{t} after [mem_val 50] [mem_val new]
+            r lset lsrc{t} 10 [string repeat y 100]
+            set usage [r memory usage lsrc{t}]
+            # The key names have the same length, so the key part is equal too.
+            r copy lsrc{t} ldst{t} replace
+            assert_equal $usage [r memory usage ldst{t}]
+            set dump [r dump lsrc{t}]
+            r restore lres{t} 0 $dump replace
+            assert_equal $usage [r memory usage lres{t}]
+            r debug reload
+            assert_equal $usage [r memory usage lsrc{t}]
+            assert_equal $usage [r memory usage ldst{t}]
+        } {} {needs:debug}
+
+        test "MEMORY USAGE of list across listpack and quicklist conversion (compress $compress)" {
+            r del mylist{t}
+            r rpush mylist{t} a b c
+            assert_encoding listpack mylist{t}
+            set small [r memory usage mylist{t}]
+            for {set i 0} {$i < 20} {incr i} { r rpush mylist{t} [mem_val $i] }
+            assert_encoding quicklist mylist{t}
+            assert_morethan [r memory usage mylist{t}] $small
+            r ltrim mylist{t} 0 0
+            assert_encoding listpack mylist{t}
+            r memory usage mylist{t}
+        }
+    }
+}
