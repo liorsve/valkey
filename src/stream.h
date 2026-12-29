@@ -21,6 +21,9 @@ typedef struct stream {
     streamID first_id;             /* The first non-tombstone entry, zero if empty. */
     streamID max_deleted_entry_id; /* The maximal ID that was deleted. */
     uint64_t entries_added;        /* All time count of elements added. */
+    size_t listpack_bytes;         /* Sum of lpBytes() of every listpack in 'rax'. */
+    size_t cgroups_bytes;          /* Sum of memory_bytes of every consumer group,
+                                      without the 'cgroups' rax itself. */
 } stream;
 
 /* We define an iterator to iterate stream items in an abstract way, without
@@ -70,6 +73,10 @@ typedef struct streamCG {
     rax *consumers;         /* A radix tree representing the consumers by name
                                and their associated representation in the form
                                of streamConsumer structures. */
+    size_t memory_bytes;    /* Logical bytes of this group: the struct, its PEL
+                               and consumers radix trees, one streamNACK per
+                               entry of the group PEL, and every consumer (its
+                               struct, name and PEL radix tree). */
 } streamCG;
 
 /* A specific consumer in a consumer group.  */
@@ -115,6 +122,18 @@ struct client;
 
 stream *streamNew(void);
 void freeStream(stream *s);
+size_t streamMemUsage(const stream *s);
+size_t streamComputeListpackBytes(const stream *s);
+size_t streamComputeCGBytes(const streamCG *cg);
+size_t streamComputeCGroupsBytes(const stream *s);
+void streamTrackListpackAdded(stream *s, unsigned char *lp);
+int streamGroupPELInsert(stream *s, streamCG *cg, unsigned char *rawid, streamNACK *nack, int overwrite);
+int streamConsumerPELInsert(stream *s,
+                            streamCG *cg,
+                            streamConsumer *consumer,
+                            unsigned char *rawid,
+                            streamNACK *nack,
+                            int overwrite);
 unsigned long streamLength(const robj *subject);
 size_t streamReplyWithRange(client *c,
                             stream *s,
@@ -137,7 +156,7 @@ void streamIteratorRemoveEntry(streamIterator *si, streamID *current);
 void streamIteratorStop(streamIterator *si);
 streamCG *streamLookupCG(stream *s, sds groupname);
 streamConsumer *streamLookupConsumer(streamCG *cg, sds name);
-streamConsumer *streamCreateConsumer(streamCG *cg, sds name, robj *key, int dbid, int flags);
+streamConsumer *streamCreateConsumer(stream *s, streamCG *cg, sds name, robj *key, int dbid, int flags);
 streamCG *streamCreateCG(stream *s, char *name, size_t namelen, streamID *id, long long entries_read);
 streamNACK *streamCreateNACK(streamConsumer *consumer);
 void streamEncodeID(void *buf, streamID *id);

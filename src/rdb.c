@@ -3118,6 +3118,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
 
             /* Insert the key in the radix tree. */
             int retval = raxTryInsert(s->rax, (unsigned char *)nodekey, sizeof(streamID), lp, NULL);
+            if (retval) streamTrackListpackAdded(s, lp);
             sdsfree(nodekey);
             if (!retval) {
                 rdbReportCorruptRDB("Listpack re-added with existing key");
@@ -3264,7 +3265,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                     streamFreeNACK(nack);
                     return NULL;
                 }
-                if (!raxTryInsert(cgroup->pel, rawid, sizeof(rawid), nack, NULL)) {
+                if (!streamGroupPELInsert(s, cgroup, rawid, nack, 0)) {
                     rdbReportCorruptRDB("Duplicated global PEL entry "
                                         "loading stream consumer group");
                     decrRefCount(o);
@@ -3288,7 +3289,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                     decrRefCount(o);
                     return NULL;
                 }
-                streamConsumer *consumer = streamCreateConsumer(cgroup, cname, NULL, 0, SCC_NO_NOTIFY | SCC_NO_DIRTIFY);
+                streamConsumer *consumer = streamCreateConsumer(s, cgroup, cname, NULL, 0, SCC_NO_NOTIFY | SCC_NO_DIRTIFY);
                 sdsfree(cname);
                 if (!consumer) {
                     rdbReportCorruptRDB("Duplicate stream consumer detected.");
@@ -3349,7 +3350,7 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
                         return NULL;
                     }
                     nack->consumer = consumer;
-                    if (!raxTryInsert(consumer->pel, rawid, sizeof(rawid), nack, NULL)) {
+                    if (!streamConsumerPELInsert(s, cgroup, consumer, rawid, nack, 0)) {
                         rdbReportCorruptRDB("Duplicated consumer PEL entry "
                                             " loading a stream consumer "
                                             "group");

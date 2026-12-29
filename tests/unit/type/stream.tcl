@@ -1740,6 +1740,106 @@ start_server {
         assert_equal "0-0" [dict get $reply recorded-first-entry-id]
     }
 
+    # The tests below call MEMORY USAGE after each step. With
+    # enable-debug-assert, MEMORY USAGE also checks that the listpack bytes
+    # counter matches a full walk of the listpacks.
+    test {MEMORY USAGE of a stream tracks listpack changes} {
+        r DEL mystream{t} mystream2{t} mystream3{t}
+        for {set j 1} {$j <= 350} {incr j} {
+            r XADD mystream{t} $j-0 f [string repeat x [expr {$j % 50}]]
+        }
+        set full [r MEMORY USAGE mystream{t}]
+        r XDEL mystream{t} 1-0 150-0 151-0 349-0
+        r MEMORY USAGE mystream{t}
+        r XTRIM mystream{t} MINID 120
+        r XTRIM mystream{t} MAXLEN ~ 150
+        r XTRIM mystream{t} MAXLEN = 120
+        assert_lessthan [r MEMORY USAGE mystream{t}] $full
+        r COPY mystream{t} mystream2{t}
+        r MEMORY USAGE mystream2{t}
+        r RESTORE mystream3{t} 0 [r DUMP mystream{t}]
+        r MEMORY USAGE mystream3{t}
+        r XADD mystream3{t} * f v
+        r MEMORY USAGE mystream3{t}
+
+        # An exact trim that removes the last live entry of a node frees it.
+        r DEL mystream4{t}
+        r XADD mystream4{t} 1-0 f v
+        r XADD mystream4{t} 2-0 f v
+        r XDEL mystream4{t} 2-0
+        assert_equal 1 [r XTRIM mystream4{t} MINID 2-0]
+        assert_equal 0 [dict get [r XINFO STREAM mystream4{t}] radix-tree-keys]
+        r MEMORY USAGE mystream4{t}
+
+        # XDEL of the last live entry of a node frees the node.
+        r DEL mystream4{t}
+        r XADD mystream4{t} 1-0 f v
+        r XDEL mystream4{t} 1-0
+        assert_equal 0 [dict get [r XINFO STREAM mystream4{t}] radix-tree-keys]
+        r MEMORY USAGE mystream4{t}
+    } {*}
+
+    test {MEMORY USAGE of a stream counts listpack bytes, not their allocation} {
+        # A new node is allocated with room for more entries, and that free
+        # space is not counted. With one small entry, the stream is far
+        # smaller than the node allocation.
+        r DEL mystream
+        r XADD mystream 1-0 f v
+        assert_lessthan [r MEMORY USAGE mystream] 1024
+    }
+
+    test {MEMORY USAGE of a stream is the same for a copy and a reload} {
+        r DEL src{t} dst{t} rst{t}
+        for {set j 1} {$j <= 500} {incr j} {
+            r XADD src{t} $j-0 f [string repeat x [expr {$j % 70}]]
+        }
+        set size [r MEMORY USAGE src{t}]
+        r COPY src{t} dst{t}
+        assert_equal $size [r MEMORY USAGE dst{t}]
+        r RESTORE rst{t} 0 [r DUMP src{t}]
+        assert_equal $size [r MEMORY USAGE rst{t}]
+    }
+
+    test {MEMORY USAGE of a stream does not change when a node is sealed} {
+        # Sealing a full node shrinks its allocation to fit, which does not
+        # change its listpack bytes. The next XADD starts a new node, so
+        # compare against a stream that has the same entries in two nodes.
+        r DEL mystream
+        r config set stream-node-max-entries 4
+        for {set j 1} {$j <= 4} {incr j} {
+            r XADD mystream $j-0 f v
+        }
+        set four [r MEMORY USAGE mystream]
+        r XADD mystream 5-0 f v
+        set five [r MEMORY USAGE mystream]
+        r XDEL mystream 5-0
+        assert_equal 1 [dict get [r XINFO STREAM mystream] radix-tree-keys]
+        assert_equal $four [r MEMORY USAGE mystream]
+        assert_morethan $five $four
+        r config set stream-node-max-entries 100
+    }
+
+    test {MEMORY USAGE of a stream drops after XTRIM MAXLEN 0} {
+        r DEL mystream
+        r XADD mystream 1-0 f v
+        r XTRIM mystream MAXLEN = 0
+        set empty [r MEMORY USAGE mystream]
+        r DEL mystream
+        for {set j 1} {$j <= 1000} {incr j} {
+            r XADD mystream $j-0 f [string repeat x 100]
+        }
+        assert_morethan [r MEMORY USAGE mystream] [expr {$empty + 100000}]
+        r XTRIM mystream MAXLEN = 0
+        # The data rax is created again, so the size is the one of an empty
+        # stream. Other allocators (for example libc) can give the new rax a
+        # bigger block, so check the exact value only with jemalloc.
+        if {[string match {*jemalloc*} [s mem_allocator]]} {
+            assert_equal $empty [r MEMORY USAGE mystream]
+        } else {
+            assert_range [r MEMORY USAGE mystream] $empty [expr {$empty + 64}]
+        }
+    }
+
     test {XADD with LIMIT consecutive calls} {
         r del mystream
         r config set stream-node-max-entries 10
