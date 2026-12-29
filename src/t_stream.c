@@ -69,6 +69,184 @@ int streamParseIDOrReply(client *c, robj *o, streamID *id, uint64_t missing_seq)
  * Low level stream encoding: a radix tree of listpacks.
  * ----------------------------------------------------------------------- */
 
+/* Memory accounting.
+ *
+ * MEMORY USAGE of a stream is exact and O(1). It is the logical size of the
+ * stream, the bytes its structures need, not the bytes the allocator handed
+ * out for them:
+ *
+ * - The stream struct and the data radix tree with its listpacks. Each
+ *   listpack counts as lpBytes(), so the free space of a node that is still
+ *   open for appends is not counted. s->listpack_bytes holds the sum.
+ * - Every consumer group: the streamCG struct, its PEL and consumers radix
+ *   trees, one streamNACK per pending entry, and every consumer (the
+ *   streamConsumer struct, the name as sdsReqSize() and the consumer PEL
+ *   radix tree). A NACK is shared by the group PEL and the PEL of the
+ *   consumer that owns it, and it is counted once, as part of the group PEL.
+ *   cg->memory_bytes holds the total of one group and s->cgroups_bytes the
+ *   sum over all groups.
+ *
+ * Radix trees count as raxAllocSize(), which the rax keeps up to date in
+ * O(1). The data rax and the cgroups rax are read live. Every other rax is
+ * owned by a group, so its size changes are added to the group counter by
+ * the helpers below, which must wrap every insert into or remove from these
+ * trees. Defrag moves allocations without changing any of these sizes.
+ *
+ * With enable-debug-assert, streamMemUsage() and freeStream() recompute both
+ * counters with a full walk and assert that they match. */
+
+/* Add the size change of a rax owned by consumer group 'cg' to the counters. */
+static void streamCGTrackSizeChange(stream *s, streamCG *cg, size_t size_before, size_t size_after) {
+    if (size_after >= size_before) {
+        cg->memory_bytes += size_after - size_before;
+        s->cgroups_bytes += size_after - size_before;
+    } else {
+        cg->memory_bytes -= size_before - size_after;
+        s->cgroups_bytes -= size_before - size_after;
+    }
+}
+
+/* Insert into rax 'r' owned by consumer group 'cg', updating the counters.
+ * If the key exists, 'overwrite' replaces its value (raxInsert), otherwise
+ * the rax is not changed (raxTryInsert). Returns 1 if a new key was added. */
+static int streamCGRaxInsert(stream *s, streamCG *cg, rax *r, unsigned char *key, size_t len, void *data, int overwrite) {
+    size_t size_before = raxAllocSize(r);
+    int inserted = overwrite ? raxInsert(r, key, len, data, NULL) : raxTryInsert(r, key, len, data, NULL);
+    streamCGTrackSizeChange(s, cg, size_before, raxAllocSize(r));
+    return inserted;
+}
+
+/* Remove a key from rax 'r' owned by consumer group 'cg', updating the
+ * counters. Returns 1 if the key was found and removed. */
+static int streamCGRaxRemove(stream *s, streamCG *cg, rax *r, unsigned char *key, size_t len) {
+    size_t size_before = raxAllocSize(r);
+    int removed = raxRemove(r, key, len, NULL);
+    streamCGTrackSizeChange(s, cg, size_before, raxAllocSize(r));
+    return removed;
+}
+
+/* Add 'nack' to the PEL of group 'cg'. The group PEL owns the NACK, so a new
+ * entry also adds sizeof(streamNACK) to the counters. */
+int streamGroupPELInsert(stream *s, streamCG *cg, unsigned char *rawid, streamNACK *nack, int overwrite) {
+    int inserted = streamCGRaxInsert(s, cg, cg->pel, rawid, sizeof(streamID), nack, overwrite);
+    if (inserted) {
+        cg->memory_bytes += sizeof(streamNACK);
+        s->cgroups_bytes += sizeof(streamNACK);
+    }
+    return inserted;
+}
+
+/* Remove an entry from the PEL of group 'cg' together with the bytes of its
+ * NACK. The caller frees the NACK. */
+static int streamGroupPELRemove(stream *s, streamCG *cg, unsigned char *rawid) {
+    int removed = streamCGRaxRemove(s, cg, cg->pel, rawid, sizeof(streamID));
+    if (removed) {
+        cg->memory_bytes -= sizeof(streamNACK);
+        s->cgroups_bytes -= sizeof(streamNACK);
+    }
+    return removed;
+}
+
+/* Add 'nack' to the PEL of 'consumer', a consumer of group 'cg'. The NACK is
+ * already counted by the group PEL, so only the rax size change is added. */
+int streamConsumerPELInsert(stream *s,
+                            streamCG *cg,
+                            streamConsumer *consumer,
+                            unsigned char *rawid,
+                            streamNACK *nack,
+                            int overwrite) {
+    return streamCGRaxInsert(s, cg, consumer->pel, rawid, sizeof(streamID), nack, overwrite);
+}
+
+/* Remove an entry from the PEL of 'consumer', a consumer of group 'cg'. */
+static int streamConsumerPELRemove(stream *s, streamCG *cg, streamConsumer *consumer, unsigned char *rawid) {
+    return streamCGRaxRemove(s, cg, consumer->pel, rawid, sizeof(streamID));
+}
+
+/* Logical bytes of one consumer: the struct, its name and its PEL rax. The
+ * NACKs in its PEL are counted by the group PEL. */
+static size_t streamConsumerMemUsage(const streamConsumer *consumer) {
+    return sizeof(*consumer) + sdsReqSize(sdslen(consumer->name), sdsType(consumer->name)) +
+           raxAllocSize(consumer->pel);
+}
+
+/* Logical bytes of a new consumer group: the struct and its two empty rax. */
+static size_t streamCGBaseMemUsage(const streamCG *cg) {
+    return sizeof(*cg) + raxAllocSize(cg->pel) + raxAllocSize(cg->consumers);
+}
+
+/* Add a listpack that was just inserted into the data rax to the counter. */
+void streamTrackListpackAdded(stream *s, unsigned char *lp) {
+    s->listpack_bytes += lpBytes(lp);
+}
+
+/* Remove a listpack from the counter. Call it before the listpack is freed. */
+static void streamTrackListpackRemoved(stream *s, unsigned char *lp) {
+    s->listpack_bytes -= lpBytes(lp);
+}
+
+/* Add the size change of a listpack that was changed in place. */
+static void streamTrackListpackChange(stream *s, size_t bytes_before, size_t bytes_after) {
+    if (bytes_after >= bytes_before) {
+        s->listpack_bytes += bytes_after - bytes_before;
+    } else {
+        s->listpack_bytes -= bytes_before - bytes_after;
+    }
+}
+
+/* Recompute by a full walk what s->listpack_bytes must be. This is O(number
+ * of listpacks) and is used to check the counter. */
+size_t streamComputeListpackBytes(const stream *s) {
+    size_t bytes = 0;
+    raxIterator ri;
+    raxStart(&ri, s->rax);
+    raxSeek(&ri, "^", NULL, 0);
+    while (raxNext(&ri)) bytes += lpBytes(ri.data);
+    raxStop(&ri);
+    return bytes;
+}
+
+/* Recompute by a full walk what cg->memory_bytes must be. This is O(number
+ * of consumers) and is used to check the counter. */
+size_t streamComputeCGBytes(const streamCG *cg) {
+    size_t bytes = streamCGBaseMemUsage(cg) + raxSize(cg->pel) * sizeof(streamNACK);
+    raxIterator ri;
+    raxStart(&ri, cg->consumers);
+    raxSeek(&ri, "^", NULL, 0);
+    while (raxNext(&ri)) bytes += streamConsumerMemUsage(ri.data);
+    raxStop(&ri);
+    return bytes;
+}
+
+/* Recompute by a full walk what s->cgroups_bytes must be, and check the
+ * counter of each group on the way when debug asserts are enabled. This is
+ * O(number of groups and consumers) and is used to check the counter. */
+size_t streamComputeCGroupsBytes(const stream *s) {
+    if (s->cgroups == NULL) return 0;
+    size_t bytes = 0;
+    raxIterator ri;
+    raxStart(&ri, s->cgroups);
+    raxSeek(&ri, "^", NULL, 0);
+    while (raxNext(&ri)) {
+        streamCG *cg = ri.data;
+        size_t group_bytes = streamComputeCGBytes(cg);
+        debugServerAssert(cg->memory_bytes == group_bytes);
+        bytes += group_bytes;
+    }
+    raxStop(&ri);
+    return bytes;
+}
+
+/* Return the logical memory of the stream in bytes, as described above. All
+ * terms are O(1). */
+size_t streamMemUsage(const stream *s) {
+    debugServerAssert(s->listpack_bytes == streamComputeListpackBytes(s));
+    debugServerAssert(s->cgroups_bytes == streamComputeCGroupsBytes(s));
+    size_t bytes = sizeof(*s) + raxAllocSize(s->rax) + s->listpack_bytes;
+    if (s->cgroups) bytes += raxAllocSize(s->cgroups) + s->cgroups_bytes;
+    return bytes;
+}
+
 /* Create a new stream data structure. */
 stream *streamNew(void) {
     stream *s = zmalloc(sizeof(*s));
@@ -81,12 +259,18 @@ stream *streamNew(void) {
     s->max_deleted_entry_id.seq = 0;
     s->max_deleted_entry_id.ms = 0;
     s->entries_added = 0;
+    s->listpack_bytes = 0;
+    s->cgroups_bytes = 0;
     s->cgroups = NULL; /* Created on demand to save memory when not used. */
     return s;
 }
 
 /* Free a stream, including the listpacks stored inside the radix tree. */
 void freeStream(stream *s) {
+    /* Check the counters of every stream that is freed, not only of the ones
+     * that MEMORY USAGE reads. */
+    debugServerAssert(s->listpack_bytes == streamComputeListpackBytes(s));
+    debugServerAssert(s->cgroups_bytes == streamComputeCGroupsBytes(s));
     raxFreeWithCallback(s->rax, lpFreeVoid);
     if (s->cgroups) raxFreeWithCallback(s->cgroups, streamFreeCGVoid);
     zfree(s);
@@ -187,6 +371,7 @@ robj *streamDup(robj *o) {
         memcpy(new_lp, lp, lp_bytes);
         memcpy(rax_key, ri.key, sizeof(rax_key));
         raxInsert(new_s->rax, (unsigned char *)&rax_key, sizeof(rax_key), new_lp, NULL);
+        streamTrackListpackAdded(new_s, new_lp);
     }
     new_s->length = s->length;
     new_s->first_id = s->first_id;
@@ -217,7 +402,7 @@ robj *streamDup(robj *o) {
             streamNACK *new_nack = streamCreateNACK(NULL);
             new_nack->delivery_time = nack->delivery_time;
             new_nack->delivery_count = nack->delivery_count;
-            raxInsert(new_cg->pel, ri_cg_pel.key, sizeof(streamID), new_nack, NULL);
+            streamGroupPELInsert(new_s, new_cg, ri_cg_pel.key, new_nack, 1);
         }
         raxStop(&ri_cg_pel);
 
@@ -227,12 +412,9 @@ robj *streamDup(robj *o) {
         raxSeek(&ri_consumers, "^", NULL, 0);
         while (raxNext(&ri_consumers)) {
             streamConsumer *consumer = ri_consumers.data;
-            streamConsumer *new_consumer;
-            new_consumer = zmalloc(sizeof(*new_consumer));
-            new_consumer->name = sdsdup(consumer->name);
-            new_consumer->pel = raxNew();
-            raxInsert(new_cg->consumers, (unsigned char *)new_consumer->name, sdslen(new_consumer->name), new_consumer,
-                      NULL);
+            streamConsumer *new_consumer =
+                streamCreateConsumer(new_s, new_cg, consumer->name, NULL, 0, SCC_NO_NOTIFY | SCC_NO_DIRTIFY);
+            serverAssert(new_consumer != NULL);
             new_consumer->seen_time = consumer->seen_time;
             new_consumer->active_time = consumer->active_time;
 
@@ -248,7 +430,7 @@ robj *streamDup(robj *o) {
 
                 streamNACK *new_nack = result;
                 new_nack->consumer = new_consumer;
-                raxInsert(new_consumer->pel, ri_cpel.key, sizeof(streamID), new_nack, NULL);
+                streamConsumerPELInsert(new_s, new_cg, new_consumer, ri_cpel.key, new_nack, 1);
             }
             raxStop(&ri_cpel);
         }
@@ -475,7 +657,7 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
     raxStart(&ri, s->rax);
     raxSeek(&ri, "$", NULL, 0);
 
-    size_t lp_bytes = 0;      /* Total bytes in the tail listpack. */
+    size_t lp_bytes = 0;      /* Total bytes in the tail listpack, 0 for a new one. */
     unsigned char *lp = NULL; /* Tail listpack pointer. */
     /* What the rax holds for the key this call writes, NULL if it holds nothing.
      * Only used to skip a raxInsert storing a pointer the rax already has. */
@@ -544,7 +726,8 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
         }
 
         if (new_node) {
-            /* Shrink extra pre-allocated memory */
+            /* Shrink extra pre-allocated memory. This does not change
+             * lpBytes(), so s->listpack_bytes stays the same. */
             lp = lpShrinkToFit(lp);
             if (rax_lp != lp) raxInsert(s->rax, ri.key, ri.key_len, lp, NULL);
             rax_lp = NULL; /* the rest of this call writes rax_key, a new key */
@@ -554,6 +737,7 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
 
     int flags = STREAM_ITEM_FLAG_NONE;
     if (lp == NULL) {
+        lp_bytes = 0; /* The new node is not counted yet. */
         primary_id = id;
         streamEncodeID(rax_key, &id);
         /* Create the listpack having the primary entry ID and fields.
@@ -656,6 +840,7 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
 
     /* Insert back into the tree in order to update the listpack pointer. */
     if (rax_lp != lp) raxInsert(s->rax, (unsigned char *)&rax_key, sizeof(rax_key), lp, NULL);
+    streamTrackListpackChange(s, lp_bytes, lpBytes(lp));
     s->length++;
     s->entries_added++;
     s->last_id = id;
@@ -727,6 +912,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
         int64_t deleted = s->length;
         raxFreeWithCallback(s->rax, lpFreeVoid);
         s->rax = raxNew();
+        s->listpack_bytes = 0;
         s->length = 0;
         s->first_id.ms = 0;
         s->first_id.seq = 0;
@@ -765,6 +951,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
         }
 
         if (remove_node) {
+            streamTrackListpackRemoved(s, lp);
             lpFree(lp);
             raxRemove(s->rax, ri.key, ri.key_len, NULL);
             raxSeek(&ri, ">=", ri.key, ri.key_len);
@@ -778,6 +965,7 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
         if (approx) break;
 
         /* Now we have to trim entries from within 'lp' */
+        size_t lp_bytes_before_trim = lpBytes(lp);
         int64_t deleted_from_lp = 0;
 
         p = lpNext(lp, p); /* Skip deleted field. */
@@ -861,10 +1049,13 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
             /* TODO: perform a garbage collection. */
         }
 
+        /* Marking entries as deleted can change the integer encodings. */
+        streamTrackListpackChange(s, lp_bytes_before_trim, lpBytes(lp));
         if (entries == 0) {
             /* As XDEL does, free a node left with no live entries. Otherwise
              * a later trim frees it while removing no entry, and that trim
              * is not propagated. */
+            streamTrackListpackRemoved(s, lp);
             lpFree(lp);
             raxRemove(s->rax, ri.key, ri.key_len, NULL);
         } else {
@@ -1357,6 +1548,7 @@ void streamIteratorRemoveEntry(streamIterator *si, streamID *current) {
      * We start flagging: */
     int64_t flags = lpGetInteger(si->lp_flags);
     flags |= STREAM_ITEM_FLAG_DELETED;
+    size_t lp_bytes_before = lpBytes(lp); /* The size s->listpack_bytes holds. */
     lp = lpReplaceInteger(lp, &si->lp_flags, flags);
 
     /* Change the valid/deleted entries count in the primary entry. */
@@ -1366,6 +1558,7 @@ void streamIteratorRemoveEntry(streamIterator *si, streamID *current) {
     if (aux == 1) {
         /* If this is the last element in the listpack, we can remove the whole
          * node. */
+        si->stream->listpack_bytes -= lp_bytes_before;
         lpFree(lp);
         raxRemove(si->stream->rax, si->ri.key, si->ri.key_len, NULL);
     } else {
@@ -1374,6 +1567,7 @@ void streamIteratorRemoveEntry(streamIterator *si, streamID *current) {
         p = lpNext(lp, p); /* Seek deleted field. */
         aux = lpGetInteger(p);
         lp = lpReplaceInteger(lp, &p, aux + 1);
+        streamTrackListpackChange(si->stream, lp_bytes_before, lpBytes(lp));
 
         /* Update the listpack with the new pointer. */
         if (si->lp != lp) raxInsert(si->stream->rax, si->ri.key, si->ri.key_len, lp, NULL);
@@ -1892,8 +2086,8 @@ size_t streamReplyWithRange(client *c,
              * will not require extra lookups. We'll fix the problem later
              * if we find that there is already an entry for this ID. */
             streamNACK *nack = streamCreateNACK(consumer);
-            int group_inserted = raxTryInsert(group->pel, buf, sizeof(buf), nack, NULL);
-            int consumer_inserted = raxTryInsert(consumer->pel, buf, sizeof(buf), nack, NULL);
+            int group_inserted = streamGroupPELInsert(s, group, buf, nack, 0);
+            int consumer_inserted = streamConsumerPELInsert(s, group, consumer, buf, nack, 0);
 
             /* Now we can check if the entry was already busy, and
              * in that case reassign the entry to the new consumer,
@@ -1904,13 +2098,13 @@ size_t streamReplyWithRange(client *c,
                 int found = raxFind(group->pel, buf, sizeof(buf), &result);
                 serverAssert(found);
                 nack = result;
-                raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
+                streamConsumerPELRemove(s, group, nack->consumer, buf);
                 /* Update the consumer and NACK metadata. */
                 nack->consumer = consumer;
                 nack->delivery_time = commandTimeSnapshot();
                 nack->delivery_count = 1;
                 /* Add the entry in the new consumer local PEL. */
-                raxInsert(consumer->pel, buf, sizeof(buf), nack, NULL);
+                streamConsumerPELInsert(s, group, consumer, buf, nack, 1);
             } else if (group_inserted == 1 && consumer_inserted == 0) {
                 serverPanic("NACK half-created. Should not be possible.");
             }
@@ -2584,8 +2778,8 @@ void xreadCommand(client *c) {
             }
             consumer = streamLookupConsumer(groups[i], objectGetVal(consumername));
             if (consumer == NULL) {
-                consumer = streamCreateConsumer(groups[i], objectGetVal(consumername), c->argv[streams_arg + i], c->db->id,
-                                                SCC_DEFAULT);
+                consumer = streamCreateConsumer(s, groups[i], objectGetVal(consumername), c->argv[streams_arg + i],
+                                                c->db->id, SCC_DEFAULT);
                 consumer_created = 1;
                 modified_stream = 1;
             }
@@ -2702,14 +2896,14 @@ void streamFreeNACK(streamNACK *na) {
 /* Delete a pending entry from the group PEL and from the PEL of the consumer
  * owning it, freeing the NACK. Returns 1 if entry was pending and was deleted,
  * 0 otherwise leaving both group & individual consumer PEL untouched. */
-static int streamDeletePELEntry(rax *pel, streamID *id) {
+static int streamDeletePELEntry(stream *s, streamCG *cg, streamID *id) {
     unsigned char buf[sizeof(streamID)];
     streamEncodeID(buf, id);
     void *result;
-    if (!raxFind(pel, buf, sizeof(buf), &result)) return 0;
+    if (!raxFind(cg->pel, buf, sizeof(buf), &result)) return 0;
     streamNACK *nack = result;
-    raxRemove(pel, buf, sizeof(buf), NULL);
-    raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
+    streamGroupPELRemove(s, cg, buf);
+    streamConsumerPELRemove(s, cg, nack->consumer, buf);
     streamFreeNACK(nack);
     return 1;
 }
@@ -2745,6 +2939,9 @@ streamCG *streamCreateCG(stream *s, char *name, size_t namelen, streamID *id, lo
     cg->last_id = *id;
     cg->entries_read = entries_read;
     raxInsert(s->cgroups, (unsigned char *)name, namelen, cg, NULL);
+    /* The cgroups rax itself is read live by streamMemUsage(). */
+    cg->memory_bytes = streamCGBaseMemUsage(cg);
+    s->cgroups_bytes += cg->memory_bytes;
     return cg;
 }
 
@@ -2773,18 +2970,20 @@ streamCG *streamLookupCG(stream *s, sds groupname) {
  * If the consumer exists, return NULL. As a side effect, when the consumer
  * is successfully created, the key space will be notified and dirty++ unless
  * the SCC_NO_NOTIFY or SCC_NO_DIRTIFY flags is specified. */
-streamConsumer *streamCreateConsumer(streamCG *cg, sds name, robj *key, int dbid, int flags) {
+streamConsumer *streamCreateConsumer(stream *s, streamCG *cg, sds name, robj *key, int dbid, int flags) {
     if (cg == NULL) return NULL;
     int notify = !(flags & SCC_NO_NOTIFY);
     int dirty = !(flags & SCC_NO_DIRTIFY);
     streamConsumer *consumer = zmalloc(sizeof(*consumer));
-    int success = raxTryInsert(cg->consumers, (unsigned char *)name, sdslen(name), consumer, NULL);
+    int success = streamCGRaxInsert(s, cg, cg->consumers, (unsigned char *)name, sdslen(name), consumer, 0);
     if (!success) {
         zfree(consumer);
         return NULL;
     }
     consumer->name = sdsdup(name);
     consumer->pel = raxNew();
+    cg->memory_bytes += streamConsumerMemUsage(consumer);
+    s->cgroups_bytes += streamConsumerMemUsage(consumer);
     consumer->active_time = -1;
     consumer->seen_time = commandTimeSnapshot();
     if (dirty) server.dirty++;
@@ -2801,7 +3000,7 @@ streamConsumer *streamLookupConsumer(streamCG *cg, sds name) {
 }
 
 /* Delete the consumer specified in the consumer group 'cg'. */
-void streamDelConsumer(streamCG *cg, streamConsumer *consumer) {
+void streamDelConsumer(stream *s, streamCG *cg, streamConsumer *consumer) {
     /* Iterate all the consumer pending messages, deleting every corresponding
      * entry from the global entry. */
     raxIterator ri;
@@ -2809,13 +3008,16 @@ void streamDelConsumer(streamCG *cg, streamConsumer *consumer) {
     raxSeek(&ri, "^", NULL, 0);
     while (raxNext(&ri)) {
         streamNACK *nack = ri.data;
-        raxRemove(cg->pel, ri.key, ri.key_len, NULL);
+        streamGroupPELRemove(s, cg, ri.key);
         streamFreeNACK(nack);
     }
     raxStop(&ri);
 
-    /* Deallocate the consumer. */
-    raxRemove(cg->consumers, (unsigned char *)consumer->name, sdslen(consumer->name), NULL);
+    /* Deallocate the consumer. Its PEL is freed as a whole, so its current
+     * size is what the counters hold for it. */
+    cg->memory_bytes -= streamConsumerMemUsage(consumer);
+    s->cgroups_bytes -= streamConsumerMemUsage(consumer);
+    streamCGRaxRemove(s, cg, cg->consumers, (unsigned char *)consumer->name, sdslen(consumer->name));
     streamFreeConsumer(consumer);
 }
 
@@ -2956,6 +3158,8 @@ void xgroupCommand(client *c) {
     } else if (!strcasecmp(opt, "DESTROY") && c->argc == 4) {
         if (cg) {
             raxRemove(s->cgroups, (unsigned char *)grpname, sdslen(grpname), NULL);
+            /* The group counter holds all its bytes, so no walk is needed. */
+            s->cgroups_bytes -= cg->memory_bytes;
             streamFreeCG(cg);
             signalModifiedKey(c, c->db, c->argv[2]);
             server.dirty++;
@@ -2967,7 +3171,8 @@ void xgroupCommand(client *c) {
             addReply(c, shared.czero);
         }
     } else if (!strcasecmp(opt, "CREATECONSUMER") && c->argc == 5) {
-        streamConsumer *created = streamCreateConsumer(cg, objectGetVal(c->argv[4]), c->argv[2], c->db->id, SCC_DEFAULT);
+        streamConsumer *created =
+            streamCreateConsumer(s, cg, objectGetVal(c->argv[4]), c->argv[2], c->db->id, SCC_DEFAULT);
         if (created) signalModifiedKey(c, c->db, c->argv[2]);
         addReplyLongLong(c, created ? 1 : 0);
     } else if (!strcasecmp(opt, "DELCONSUMER") && c->argc == 5) {
@@ -2977,7 +3182,7 @@ void xgroupCommand(client *c) {
             /* Delete the consumer and returns the number of pending messages
              * that were yet associated with such a consumer. */
             pending = raxSize(consumer->pel);
-            streamDelConsumer(cg, consumer);
+            streamDelConsumer(s, cg, consumer);
             signalModifiedKey(c, c->db, c->argv[2]);
             server.dirty++;
             notifyKeyspaceEvent(NOTIFY_STREAM, "xgroup-delconsumer", c->argv[2], c->db->id);
@@ -3103,7 +3308,7 @@ void xackCommand(client *c) {
         /* Lookup the ID in the group PEL: it will have a reference to the
          * NACK structure that will have a reference to the consumer, so that
          * we are able to remove the entry from both PELs. */
-        if (streamDeletePELEntry(group->pel, &ids[j - 3])) {
+        if (streamDeletePELEntry(objectGetVal(o), group, &ids[j - 3])) {
             acknowledged++;
             server.dirty++;
         }
@@ -3460,10 +3665,11 @@ void xclaimCommand(client *c) {
     }
 
     /* Do the actual claiming. */
+    stream *s = objectGetVal(o);
     streamConsumer *consumer = streamLookupConsumer(group, objectGetVal(c->argv[3]));
     int consumer_created = 0;
     if (consumer == NULL) {
-        consumer = streamCreateConsumer(group, objectGetVal(c->argv[3]), c->argv[1], c->db->id, SCC_DEFAULT);
+        consumer = streamCreateConsumer(s, group, objectGetVal(c->argv[3]), c->argv[1], c->db->id, SCC_DEFAULT);
         consumer_created = 1;
         modified = 1;
     }
@@ -3492,8 +3698,8 @@ void xclaimCommand(client *c) {
                 server.dirty++;
                 modified = 1;
                 /* Release the NACK */
-                raxRemove(group->pel, buf, sizeof(buf), NULL);
-                raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
+                streamGroupPELRemove(s, group, buf);
+                streamConsumerPELRemove(s, group, nack->consumer, buf);
                 streamFreeNACK(nack);
                 continue;
             }
@@ -3504,7 +3710,7 @@ void xclaimCommand(client *c) {
         if (force && nack == NULL) {
             /* Create the NACK. */
             nack = streamCreateNACK(NULL);
-            raxInsert(group->pel, buf, sizeof(buf), nack, NULL);
+            streamGroupPELInsert(s, group, buf, nack, 1);
         }
 
         if (nack != NULL) {
@@ -3523,7 +3729,7 @@ void xclaimCommand(client *c) {
                 /* Remove the entry from the old consumer.
                  * Note that nack->consumer is NULL if we created the
                  * NACK above because of the FORCE option. */
-                if (nack->consumer) raxRemove(nack->consumer->pel, buf, sizeof(buf), NULL);
+                if (nack->consumer) streamConsumerPELRemove(s, group, nack->consumer, buf);
             }
             nack->delivery_time = deliverytime;
             /* Set the delivery attempts counter if given; otherwise,
@@ -3535,7 +3741,7 @@ void xclaimCommand(client *c) {
             }
             if (nack->consumer != consumer) {
                 /* Add the entry in the new consumer local PEL. */
-                raxInsert(consumer->pel, buf, sizeof(buf), nack, NULL);
+                streamConsumerPELInsert(s, group, consumer, buf, nack, 1);
                 nack->consumer = consumer;
             }
             /* Send the reply for this entry. */
@@ -3648,10 +3854,11 @@ void xautoclaimCommand(client *c) {
     }
 
     /* Do the actual claiming. */
+    stream *s = objectGetVal(o);
     streamConsumer *consumer = streamLookupConsumer(group, objectGetVal(c->argv[3]));
     int consumer_created = 0;
     if (consumer == NULL) {
-        consumer = streamCreateConsumer(group, objectGetVal(c->argv[3]), c->argv[1], c->db->id, SCC_DEFAULT);
+        consumer = streamCreateConsumer(s, group, objectGetVal(c->argv[3]), c->argv[1], c->db->id, SCC_DEFAULT);
         consumer_created = 1;
         modified = 1;
     }
@@ -3686,8 +3893,8 @@ void xautoclaimCommand(client *c) {
             server.dirty++;
             modified = 1;
             /* Clear this entry from the PEL, it no longer exists */
-            raxRemove(group->pel, ri.key, ri.key_len, NULL);
-            raxRemove(nack->consumer->pel, ri.key, ri.key_len, NULL);
+            streamGroupPELRemove(s, group, ri.key);
+            streamConsumerPELRemove(s, group, nack->consumer, ri.key);
             streamFreeNACK(nack);
             /* Remember the ID for later */
             deleted_ids[deleted_id_num++] = id;
@@ -3705,7 +3912,7 @@ void xautoclaimCommand(client *c) {
             /* Remove the entry from the old consumer.
              * Note that nack->consumer is NULL if we created the
              * NACK above because of the FORCE option. */
-            if (nack->consumer) raxRemove(nack->consumer->pel, ri.key, ri.key_len, NULL);
+            if (nack->consumer) streamConsumerPELRemove(s, group, nack->consumer, ri.key);
         }
 
         /* Update the consumer and idle time. */
@@ -3715,7 +3922,7 @@ void xautoclaimCommand(client *c) {
 
         if (nack->consumer != consumer) {
             /* Add the entry in the new consumer local PEL. */
-            raxInsert(consumer->pel, ri.key, ri.key_len, nack, NULL);
+            streamConsumerPELInsert(s, group, consumer, ri.key, nack, 1);
             nack->consumer = consumer;
         }
 
@@ -3922,7 +4129,7 @@ static void xdelGenericCommand(client *c, xdelVariant variant) {
 
             if (group) {
                 /* XACKDEL KEEPREF: only delete if pending in target group. */
-                if (!streamDeletePELEntry(group->pel, id)) {
+                if (!streamDeletePELEntry(s, group, id)) {
                     if (array_reply) resps[j] = -1;
                     continue;
                 }
@@ -3949,7 +4156,7 @@ static void xdelGenericCommand(client *c, xdelVariant variant) {
      * it in Phase 2. XDELEX has no target group so this phase is skipped. */
     if (group) {
         for (size_t j = 0; j < id_count; j++) {
-            if (streamDeletePELEntry(group->pel, &ids[j])) {
+            if (streamDeletePELEntry(s, group, &ids[j])) {
                 acked++;
                 acked_flags[j] = 1;
                 /* resps[j] stays 1: eligible for deletion. */
@@ -3987,7 +4194,7 @@ static void xdelGenericCommand(client *c, xdelVariant variant) {
                 streamID *id = &ids[j];
 
                 if (mode == PELMODE_DELREF) {
-                    if (streamDeletePELEntry(cg->pel, id)) {
+                    if (streamDeletePELEntry(s, cg, id)) {
                         acked++;
                         cleared[j] = 1;
                     }
